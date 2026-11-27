@@ -37,8 +37,12 @@ class Odometry:
         return sensors
 
     def get_pose(self, sensor_data, prev_sensor_data):
-        """Compute pose using current sensor data and previous sensor data.
-        This method should return relative pose [x,y,z,roll,pitch,yaw]
+        """Compute the pose of the FIRST sensor in sensors() at the current frame, relative to its pose at frame 0.
+
+        Return either a 4x4 matrix or [x, y, z, roll, pitch, yaw] (meters, degrees) in CARLA's sensor axes
+        (x forward, y right, z up), or None if there is no estimate (frame 0 is the origin; later frames keep the
+        previous estimate). utils/pose.py has pose_to_matrix / matrix_to_pose / relative_pose helpers.
+        Note: OpenCV camera axes are x right, y down, z forward; convert before returning.
         """
         # Prev sensor data on initialization would be None
         if prev_sensor_data is None:

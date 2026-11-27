@@ -6,14 +6,11 @@
 # This work is licensed under the terms of the MIT license.
 # For a copy, see <https://opensource.org/licenses/MIT>.
 
-"""Example of automatic vehicle control from client side."""
-
-from __future__ import print_function
+"""Example of automatic vehicle control from client side, with a python defined agent"""
 
 import argparse
 import collections
 import datetime
-import glob
 import logging
 import math
 import os
@@ -40,17 +37,6 @@ except ImportError:
         'cannot import numpy, make sure numpy package is installed')
 
 # ==============================================================================
-# -- Find CARLA module ---------------------------------------------------------
-# ==============================================================================
-try:
-    sys.path.append(glob.glob('../carla/dist/carla-*%d.%d-%s.egg' % (
-        sys.version_info.major,
-        sys.version_info.minor,
-        'win-amd64' if os.name == 'nt' else 'linux-x86_64'))[0])
-except IndexError:
-    pass
-
-# ==============================================================================
 # -- Add PythonAPI for release mode --------------------------------------------
 # ===========sdf===================================================================
 try:
@@ -68,6 +54,7 @@ from agents.navigation.agent_wrapper import AgentWrapper  # pylint: disable=impo
 
 from utils.transform import Transform
 from scipy.spatial.transform import Rotation
+from utils.pose import as_matrix, trajectory_entry
 
 # from utils.pygame_drawing import PyGameDrawing
 # ==============================================================================
@@ -295,7 +282,7 @@ class HUD(object):
         """Gets informations from the world at every tick"""
         self._server_clock.tick()
         self.server_fps = self._server_clock.get_fps()
-        self.frame = timestamp.frame_count
+        self.frame = timestamp.frame
         self.simulation_time = timestamp.elapsed_seconds
 
     def tick(self, world, clock):
@@ -642,6 +629,10 @@ class CameraManager(object):
         self.est_trajectories = []
 
     def add_sensor(self, sensor_info):
+        # Ground truth for Lab 2 is the pose of the FIRST sensor in Odometry.sensors()
+        ref = sensor_info[0]
+        self._ref_mount = np.array(carla.Transform(carla.Location(x=ref['x'], y=ref['y'], z=ref['z']),
+            carla.Rotation(pitch=ref.get('pitch', 0.0), yaw=ref.get('yaw', 0.0), roll=ref.get('roll', 0.0))).get_matrix())
         """Add a sensor
             sensor_info: defined from autonomous (behavior) agent
         """
@@ -714,91 +705,25 @@ class CameraManager(object):
             display.blit(self.surface, (0, 0))
     
     def get_gt_pose(self):
-        '''Get camera pose from blueprint at current timestamp
-        '''
-        # Camera locations are in world coordinates
-        gt_loc = self.sensor.get_location()
-        transform = self.sensor.get_transform()
+        """Record the ground-truth world pose of the reference sensor (first sensor in Odometry.sensors())."""
+        pose = np.array(self._parent.get_transform().get_matrix()) @ self._ref_mount
+        if getattr(self, "_pose_0", None) is None:
+            self._pose_0 = pose
+        self.gt_trajectories.append(trajectory_entry(pose))
 
-        # Get rotation in euler angles (in radians)
-        rotation = transform.rotation
-        roll = np.radians(rotation.roll)
-        pitch = np.radians(rotation.pitch)
-        yaw = np.radians(rotation.yaw)
-        
-        from scipy.spatial.transform import Rotation
-        # Convert euler angles to quaternion
-        r = Rotation.from_euler('xyz', [roll, pitch, yaw])
-        quat = r.as_quat()  # Returns [x, y, z, w]
+    def update_est_trajectories(self, latest_pose):
+        """Record the estimated world pose for the same frame as the last get_gt_pose() call.
+            :param latest_pose: Odometry.get_pose() output: pose of the reference sensor relative to frame 0, either a
+                4x4 matrix or [x, y, z, roll, pitch, yaw] (meters, degrees, CARLA sensor axes); None means no estimate
+                (frame 0 is the origin; later frames keep the previous estimate)
+        """
+        if latest_pose is None:
+            pose = self._pose_0 if not self.est_trajectories else self._last_est
+        else:
+            pose = self._pose_0 @ as_matrix(latest_pose)
+        self._last_est = pose
+        self.est_trajectories.append(trajectory_entry(pose))
 
-        # Reorder quaternion to [w, x, y, z] format
-        qw, qx, qy, qz = quat[3], quat[0], quat[1], quat[2]
-        
-        self.gt_trajectories.append(np.array([gt_loc.x, gt_loc.y, gt_loc.z, qw, qx, qy, qz]).reshape((7,1)))
-    
-    def get_rel_pose(self):
-        # TESTING:
-        # Transform gt_trajectory with respect to frame 0 to get relative trajectory.
-        f0 = self.gt_trajectories[0]
-        f0_pos = f0[:3]
-        f0_quat = f0[3:]
-        # Reorder from [w, x, y, z] to [x, y, z, w]
-        quat_reordered = np.array([f0_quat[1], f0_quat[2], f0_quat[3], f0_quat[0]]).flatten()
-
-        original_rot = Rotation.from_quat(quat_reordered.flatten())  # [x, y, z, w] format
-        original_rot = original_rot.as_matrix()
-
-        # Convert current pose to rel pose
-        f1 = self.gt_trajectories[-1]
-        f1_pos = f1[:3]
-        f1_quat = f1[3:]
-        # Reorder from [w, x, y, z] to [x, y, z, w]
-        quat_reordered = np.array([f1_quat[1], f1_quat[2], f1_quat[3], f1_quat[0]]).flatten()
-
-        original_rot_f1 = Rotation.from_quat(quat_reordered.flatten())  # [x, y, z, w] format
-        original_rot_f1 = original_rot_f1.as_euler('xyz')
-        
-        world2camera = np.array(self.sensor.get_transform().get_inverse_matrix())
-        world_point = np.append(f1_pos,1)
-        rel_pos = np.dot(world2camera, world_point)
-        rel_rot = np.dot(original_rot, original_rot_f1)
-        rel_quat = Rotation.from_euler('xyz',[rel_rot[0],rel_rot[1],rel_rot[2]]).as_quat()
-
-        # Convert back to world coords
-        camera2world = np.array(self.sensor.get_transform().get_matrix())
-        world_pos = np.dot(camera2world,rel_pos)
-        world_rot = np.dot(original_rot,rel_rot)
-        world_quat = Rotation.from_euler('xyz',[world_rot[0],world_rot[1],world_rot[2]]).as_quat()
-        # pdb.set_trace()
-        self.est_trajectories.append(np.hstack((world_pos[:3],world_quat)).reshape((7,1)))
-        
-    
-    def update_est_trajectories(self,latest_pose):
-        '''Update the estimated trajectories list with the latest pose
-            :param latest_pose (6,) 6DoF [x,y,z,roll,pitch,yaw]
-        '''
-        # Convert estimated pose from camera to world
-        camera2world = np.array(self.sensor.get_transform().get_matrix()) # (4x4) A Matrix
-
-        # Obtain frame 0 reference rotation
-        f0 = self.gt_trajectories[0]
-        f0_quat = f0[3:]
-        # Reorder from [w, x, y, z] to [x, y, z, w]
-        quat_reordered = np.array([f0_quat[1], f0_quat[2], f0_quat[3], f0_quat[0]]).flatten()
-
-        original_rot = Rotation.from_quat(quat_reordered.flatten())  # [x, y, z, w] format
-        original_rot = original_rot.as_matrix()
-
-        # Translate local pose to world 
-        if latest_pose != None:
-            rel_pos = latest_pose[:3] # [x,y,z]
-            rel_rot = latest_pose[3:] # [roll, pitch, yaw]
-
-            world_pos = np.dot(camera2world,rel_pos)
-            world_rot = np.dot(original_rot,rel_rot)
-            world_quat = Rotation.from_euler('xyz',[world_rot[0],world_rot[1],world_rot[2]]).as_quat()
-            self.est_trajectories.append(np.hstack((world_pos[:3],world_quat)).reshape((7,1)))
-        
     def project_to_lidar_pygame(self, points):
         """Transform lidar points from LiDAR 3D coordinates to pygame BEV 2D plane
             lidar_data: lidar points (N,x) in LiDAR 3D coordinates
@@ -863,7 +788,7 @@ def game_loop(args):
         client = carla.Client(args.host, args.port)
         client.set_timeout(60.0)
 
-        traffic_manager = client.get_trafficmanager()
+        traffic_manager = client.get_trafficmanager(args.tm_port)
         sim_world = client.get_world()
 
         if args.sync:
@@ -919,13 +844,6 @@ def game_loop(args):
             world.render(display)
             pygame.display.flip()
             
-            # obtain gt_pose
-            world.camera_manager.get_gt_pose()
-            # rel_traj.append(world.camera_manager.get_rel_pose()) # TESTING
-
-            # Update with latest pose
-            world.camera_manager.update_est_trajectories(agent.latest_pose)
-
             if agent.done():
                 if args.loop:
                     agent.set_destination(random.choice(spawn_points).location)
@@ -935,7 +853,10 @@ def game_loop(args):
                     print("The target has been reached, stopping the simulation")
                     break
 
+            # Ground truth and estimate for the same frame: record GT, run the agent (calls Odometry.get_pose), record estimate
+            world.camera_manager.get_gt_pose()
             control = agent.run_step()
+            world.camera_manager.update_est_trajectories(agent.latest_pose)
             if control is not None:
                 control.manual_gear_shift = False
                 world.player.apply_control(control)
@@ -969,60 +890,41 @@ def main():
     argparser = argparse.ArgumentParser(
         description='CARLA Automatic Control Client')
     argparser.add_argument(
-        '-v', '--verbose',
-        action='store_true',
-        dest='debug',
+        '-v', '--verbose', action='store_true', dest='debug',
         help='Print debug information')
     argparser.add_argument(
-        '--host',
-        metavar='H',
-        default='127.0.0.1',
+        '--host', metavar='H', default='127.0.0.1',
         help='IP of the host server (default: 127.0.0.1)')
     argparser.add_argument(
-        '-p', '--port',
-        metavar='P',
-        default=2000,
-        type=int,
+        '-p', '--port', metavar='P', default=2000, type=int,
         help='TCP port to listen to (default: 2000)')
     argparser.add_argument(
-        '--res',
-        metavar='WIDTHxHEIGHT',
-        default='1280x720',
+        '--tm-port', metavar='P', default=8000, type=int,
+        help='Port to communicate with TM (default: 8000)')
+    argparser.add_argument(
+        '--res', metavar='WIDTHxHEIGHT', default='1280x720',
         help='Window resolution (default: 1280x720)')
     argparser.add_argument(
-        '--sync',
-        action='store_true',
+        '--sync', action='store_true',
         help='Synchronous mode execution')
     argparser.add_argument(
-        '--filter',
-        metavar='PATTERN',
-        default='vehicle.*',
+        '--filter', metavar='PATTERN', default='vehicle.*',
         help='Actor filter (default: "vehicle.*")')
     argparser.add_argument(
-        '--generation',
-        metavar='G',
-        default='2',
-        help='restrict to certain actor generation (values: "1","2","All" - default: "2")')
+        '--generation', metavar='G', default='3',
+        help='restrict to certain actor generation (values: "1","2","3","All" - default: "3")')
     argparser.add_argument(
-        '-l', '--loop',
-        action='store_true',
-        dest='loop',
+        '-l', '--loop', action='store_true', dest='loop',
         help='Sets a new random destination upon reaching the previous one (default: False)')
     argparser.add_argument(
-        "-a", "--agent", type=str,
-        choices=["Behavior", "Basic", "Constant"],
-        help="select which agent to run",
-        default="Behavior")
+        "-a", "--agent", type=str, choices=["Behavior", "Basic", "Constant"], default="Behavior",
+        help="select which agent to run")
     argparser.add_argument(
-        '-b', '--behavior', type=str,
-        choices=["cautious", "normal", "aggressive"],
-        help='Choose one of the possible agent behaviors (default: normal) ',
-        default='normal')
+        '-b', '--behavior', type=str, choices=["cautious", "normal", "aggressive"], default='normal',
+        help='Choose one of the possible agent behaviors (default: normal)')
     argparser.add_argument(
-        '-s', '--seed',
-        help='Set seed for repeating executions (default: None)',
-        default=None,
-        type=int)
+        '-s', '--seed', default=None, type=int,
+        help='Set seed for repeating executions (default: None)')
 
     args = argparser.parse_args()
 

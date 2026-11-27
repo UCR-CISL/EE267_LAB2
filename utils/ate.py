@@ -54,7 +54,7 @@ class AbsoluteTrajectoryError:
 
             # Compute error
             pos_error = np.linalg.norm(t_rel)
-            rot_error = np.arccos((np.trace(R_rel) - 1) / 2)
+            rot_error = np.arccos(np.clip((np.trace(R_rel) - 1) / 2, -1.0, 1.0))  # clip: rounding can exceed 1
             
             errors.append({
                 'position_error': pos_error,
