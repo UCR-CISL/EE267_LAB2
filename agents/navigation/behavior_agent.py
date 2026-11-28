@@ -90,6 +90,11 @@ class BehaviorAgent(BasicAgent):
         # print('Errors:',err)
         stats = ate.get_statistics()
         print(stats)
+        print('Relative error (KITTI style, segments of 50-400 m): translation %s %%, rotation %s deg/100 m'
+              % (('%.2f' % stats['t_rel_percent']) if stats['t_rel_percent'] is not None else 'n/a (route too short)',
+                 ('%.3f' % stats['r_rel_deg_per_100m']) if stats['r_rel_deg_per_100m'] is not None else 'n/a'))
+        ate.plot_drift('drift.png')
+        print('Saved drift.png (position error against distance driven)')
         ate.plot_traj()
         pass
     

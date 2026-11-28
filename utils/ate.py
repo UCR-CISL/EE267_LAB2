@@ -64,6 +64,70 @@ class AbsoluteTrajectoryError:
         self.traj_err = errors 
         return errors
     
+    @staticmethod
+    def _matrices(traj):
+        """[x, y, z, qw, qx, qy, qz] entries -> (N, 4, 4) pose matrices."""
+        a = np.array([np.asarray(p, dtype=float).reshape(-1) for p in traj])
+        m = np.tile(np.eye(4), (len(a), 1, 1))
+        if len(a):
+            m[:, :3, :3] = Rotation.from_quat(a[:, [4, 5, 6, 3]]).as_matrix()
+            m[:, :3, 3] = a[:, :3]
+        return m
+
+    def aligned_ate(self):
+        """Position error after the rigid (SE(3), no scale) alignment of the estimate to the ground truth that
+        minimizes it (Umeyama). Removes a constant offset; drift still counts."""
+        est = self._matrices(self.traj_est)[:, :3, 3]
+        gt = self._matrices(self.traj_gt)[:, :3, 3]
+        if len(est) < 3:
+            return None, None
+        mu_e, mu_g = est.mean(0), gt.mean(0)
+        U, _, Vt = np.linalg.svd((gt - mu_g).T @ (est - mu_e))
+        S = np.eye(3)
+        S[2, 2] = np.sign(np.linalg.det(U @ Vt))
+        R = U @ S @ Vt
+        err = np.linalg.norm(gt - ((R @ (est - mu_e).T).T + mu_g), axis=1)
+        return float(np.sqrt(np.mean(err ** 2))), float(np.mean(err))
+
+    def relative_errors(self, lengths=(50, 100, 200, 400), step=10):
+        """KITTI-style relative pose error: for sub-trajectories of each length (meters driven), the translation
+        error in % of the length and the rotation error in degrees per 100 m, averaged over all start frames
+        (every `step` frames) and lengths. Returns (t_rel_percent, r_rel_deg_per_100m, segments)."""
+        est, gt = self._matrices(self.traj_est), self._matrices(self.traj_gt)
+        if len(gt) < 2:
+            return None, None, 0
+        dist = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(gt[:, :3, 3], axis=0), axis=1))])
+        t_err, r_err = [], []
+        for i in range(0, len(gt), step):
+            for length in lengths:
+                j = int(np.searchsorted(dist, dist[i] + length))
+                if j >= len(gt):
+                    continue
+                rel_gt = np.linalg.inv(gt[i]) @ gt[j]
+                rel_est = np.linalg.inv(est[i]) @ est[j]
+                e = np.linalg.inv(rel_est) @ rel_gt
+                t_err.append(np.linalg.norm(e[:3, 3]) / length)
+                r_err.append(np.degrees(np.arccos(np.clip((np.trace(e[:3, :3]) - 1) / 2, -1.0, 1.0))) / length)
+        if not t_err:
+            return None, None, 0
+        return float(100 * np.mean(t_err)), float(100 * np.mean(r_err)), len(t_err)
+
+    def plot_drift(self, save_path=None):
+        """Position error against distance driven (how the estimate drifts)."""
+        import matplotlib.pyplot as plt
+        gt = self._matrices(self.traj_gt)[:, :3, 3]
+        dist = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(gt, axis=0), axis=1))])
+        err = [e['position_error'] for e in self.traj_err]
+        fig = plt.figure(figsize=(8, 4))
+        plt.plot(dist[:len(err)], err)
+        plt.xlabel('Distance driven [m]')
+        plt.ylabel('Position error [m]')
+        plt.title('Drift')
+        plt.grid(True)
+        if save_path:
+            plt.savefig(save_path)
+        plt.close(fig)
+
     def get_statistics(self):
         """
         Compute statistics of the trajectory errors
@@ -86,6 +150,8 @@ class AbsoluteTrajectoryError:
             'min_rotation': np.min(rot_errors),
             'max_rotation': np.max(rot_errors)
         }
+        stats['ate_aligned_rmse'], stats['ate_aligned_mean'] = self.aligned_ate()
+        stats['t_rel_percent'], stats['r_rel_deg_per_100m'], stats['rpe_segments'] = self.relative_errors()
         
         return stats
 
