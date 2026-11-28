@@ -805,6 +805,8 @@ def game_loop(args):
 
         hud = HUD(args.width, args.height)
         world = World(client.get_world(), hud, args)
+        if args.weather:
+            world.world.set_weather(getattr(carla.WeatherParameters, args.weather))
         controller = KeyboardControl(world)
         if args.agent == "Basic":
             agent = BasicAgent(world.player, 30)
@@ -926,6 +928,9 @@ def main():
         '-s', '--seed', default=None, type=int,
         help='Set seed for repeating executions (default: None)')
 
+    argparser.add_argument(
+        '--weather', default=None, metavar='PRESET',
+        help='Weather preset of carla.WeatherParameters, e.g. ClearNoon, WetCloudySunset (default: keep the map weather)')
     args = argparser.parse_args()
 
     args.width, args.height = [int(x) for x in args.res.split('x')]
